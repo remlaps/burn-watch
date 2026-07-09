@@ -68,7 +68,7 @@
     position:relative; z-index:2;
     margin-top:auto;
     padding:10px 14px 12px;
-    background:linear-gradient(to top, rgba(5,6,8,.9) 0%, rgba(5,6,8,.55) 55%, transparent 100%);
+    background:linear-gradient(to top, rgba(5,6,8,.9) 0%, rgba(5,6,8,.75) 60%, transparent 100%);
     pointer-events:none;
   }
   #price{
@@ -76,19 +76,35 @@
     margin-bottom:6px;
   }
   #price b{ color:var(--dim); font-weight:600; }
-  #log{ display:flex; flex-direction:column; gap:3px; }
+  #logLabel{
+    font-size:9px; letter-spacing:.12em; text-transform:uppercase;
+    color:var(--dim2); margin-bottom:4px;
+  }
+  #log{
+    display:flex; flex-direction:column; gap:3px;
+    max-height:34vh; overflow-y:auto;
+    pointer-events:auto;
+    scrollbar-width:thin; scrollbar-color:var(--dim2) transparent;
+    mask-image:linear-gradient(to bottom, transparent 0, black 10px);
+  }
+  #log::-webkit-scrollbar{ width:5px; }
+  #log::-webkit-scrollbar-thumb{ background:var(--dim2); border-radius:3px; }
+  #log::-webkit-scrollbar-track{ background:transparent; }
   #log .row{
-    font-size:11px; line-height:1.4;
-    color:var(--ink);
+    font-size:10.5px; line-height:1.5;
+    color:var(--ink); opacity:.82;
     display:flex; gap:8px; align-items:baseline;
+    padding:1px 0;
     opacity:0; transform:translateY(4px);
     animation:rise .5s ease forwards;
   }
-  #log .row .t{ color:var(--dim); font-size:9.5px; flex:none; }
+  #log .row:first-child{ opacity:1; color:var(--ink); }
+  #log .row .t{ color:var(--dim); font-size:9px; flex:none; width:62px; }
+  #log .row .from{ color:var(--dim); font-size:9.5px; flex:none; }
   #log .row .amt{ font-weight:600; }
-  #log .row .eq{ color:var(--dim); font-size:10px; }
+  #log .row .eq{ color:var(--dim); font-size:9.5px; }
   #log .empty{ font-size:10.5px; color:var(--dim2); font-style:italic; }
-  @keyframes rise{ to{ opacity:1; transform:translateY(0); } }
+  @keyframes rise{ to{ opacity:.82; transform:translateY(0); } }
 
   @media (prefers-reduced-motion: reduce){
     #dot.live{ animation:none; }
@@ -106,6 +122,7 @@
   </div>
   <div id="hud">
     <div id="price">feed median — <b id="priceVal">loading…</b></div>
+    <div id="logLabel">burn activity</div>
     <div id="log"><div class="empty">watching the chain for burns…</div></div>
   </div>
 </div>
@@ -128,8 +145,11 @@
   const BURN_ACCOUNT = "null";
   const POLL_MS = 20000;        // how often to check for new burns
   const FEED_POLL_MS = 180000;  // how often to refresh the price feed
-  const HISTORY_LOOKBACK = 100; // entries fetched per poll
-  const MAX_LOG_ROWS = 4;
+  const HISTORY_LOOKBACK = 1000; // entries fetched per page (API max)
+  const MAX_BACKFILL_PAGES = 10; // safety cap when paging backward through a busy @null
+  const RECENT_SEED_WINDOW_MS = 15 * 60 * 1000; // on first load, still surface burns from the last 15 min
+  const MAX_LOG_ROWS = 30;
+  const DEBUG = true; // set false to quiet the console
   // Reference scale (in STEEM-equivalent) used to normalize burn size
   // into a 0..1 "intensity" for the artwork. Set to ~10 SBD's worth of
   // STEEM at current feed price (~95 STEEM as of this writing) — tune
@@ -137,6 +157,10 @@
   const INTENSITY_REF = 95;
 
   let nodeIdx = 0;
+
+  function dlog(...args) {
+    if (DEBUG) console.log("[BurnWatch]", ...args);
+  }
 
   /* ---------------------------------------------------------------
    * RPC HELPERS
@@ -253,43 +277,96 @@
 
   /* ---------------------------------------------------------------
    * BURN POLLING
+   *
+   * @null receives a lot of non-burn traffic too (beneficiary reward
+   * payouts, promotion payments, etc.), so a single 1000-entry page
+   * can get consumed by that noise between polls. If the newest page
+   * doesn't reach back far enough to cover everything since our last
+   * known index, we page backward (up to MAX_BACKFILL_PAGES) until it
+   * does, instead of silently skipping whatever fell in the gap.
    * ------------------------------------------------------------- */
   let lastIndex = null;
 
+  function extractBurn(entry) {
+    const op = entry.op;
+    if (!op || op[0] !== "transfer") return null;
+    const data = op[1];
+    if (data.to !== BURN_ACCOUNT) return null;
+    const { amount, currency } = parseAmount(data.amount);
+    if (currency !== "STEEM" && currency !== "SBD") return null;
+    if (amount <= 0) return null;
+    return { from: data.from, amount, currency, timestamp: entry.timestamp };
+  }
+
   async function pollBurns() {
     try {
-      const result = await rpc("condenser_api.get_account_history",
+      const latest = await rpc("condenser_api.get_account_history",
         [BURN_ACCOUNT, -1, HISTORY_LOOKBACK]);
-      if (!Array.isArray(result) || result.length === 0) return;
+      if (!Array.isArray(latest) || latest.length === 0) {
+        dlog("poll: empty history result");
+        return;
+      }
+      const newestIndex = Math.max(...latest.map(r => r[0]));
 
       if (lastIndex === null) {
-        // seed baseline on first run — don't fire historic bursts
-        lastIndex = Math.max(...result.map(r => r[0]));
+        // First run: set baseline, but still surface anything recent so a
+        // burn sent right around page-load isn't silently swallowed.
+        lastIndex = newestIndex;
+        const cutoff = Date.now() - RECENT_SEED_WINDOW_MS;
+        const recent = latest
+          .filter(r => Date.parse((r[1].timestamp || "") + "Z") >= cutoff)
+          .sort((a, b) => a[0] - b[0]);
+        dlog("seeded baseline at index", lastIndex, "— checking", recent.length, "recent entries for burns");
+        for (const [, entry] of recent) {
+          const burn = extractBurn(entry);
+          if (burn) { dlog("recent burn found on seed:", burn); handleBurn(burn); }
+        }
         return;
       }
 
-      const fresh = result
-        .filter(r => r[0] > lastIndex)
-        .sort((a, b) => a[0] - b[0]);
-
-      for (const [idx, entry] of fresh) {
-        lastIndex = Math.max(lastIndex, idx);
-        const op = entry.op;
-        if (!op || op[0] !== "transfer") continue;
-        const data = op[1];
-        if (data.to !== BURN_ACCOUNT) continue;
-        const { amount, currency } = parseAmount(data.amount);
-        if (currency !== "STEEM" && currency !== "SBD") continue;
-        if (amount <= 0) continue;
-        handleBurn({ from: data.from, amount, currency, timestamp: entry.timestamp });
+      // Gather every page needed to cover the gap between lastIndex and newestIndex.
+      let pages = [latest];
+      let lowestSeen = Math.min(...latest.map(r => r[0]));
+      let pageCount = 1;
+      while (lowestSeen - 1 > lastIndex && pageCount < MAX_BACKFILL_PAGES) {
+        const nextStart = lowestSeen - 1;
+        const page = await rpc("condenser_api.get_account_history",
+          [BURN_ACCOUNT, nextStart, HISTORY_LOOKBACK]);
+        if (!Array.isArray(page) || page.length === 0) break;
+        pages.push(page);
+        lowestSeen = Math.min(...page.map(r => r[0]));
+        pageCount++;
       }
+      if (lowestSeen - 1 > lastIndex) {
+        dlog("warning: hit MAX_BACKFILL_PAGES, some older entries between",
+          lastIndex, "and", lowestSeen, "were not checked (very busy @null)");
+      }
+
+      const seen = new Map();
+      for (const page of pages) {
+        for (const [idx, entry] of page) {
+          if (idx > lastIndex) seen.set(idx, entry);
+        }
+      }
+      const fresh = [...seen.entries()].sort((a, b) => a[0] - b[0]);
+      dlog("poll: checked", fresh.length, "new entries across", pages.length, "page(s)");
+
+      let burnsFound = 0;
+      for (const [idx, entry] of fresh) {
+        const burn = extractBurn(entry);
+        if (burn) { burnsFound++; handleBurn(burn); }
+      }
+      dlog("poll complete —", burnsFound, "burn(s) found, lastIndex now", newestIndex);
+      lastIndex = Math.max(lastIndex, newestIndex);
     } catch (e) {
+      dlog("poll failed:", e.message || e);
       // node rotation already handled inside rpc(); just retry next tick
     }
   }
 
   function handleBurn({ from, amount, currency, timestamp }) {
     const steemEq = toSteemEquivalent(amount, currency);
+    dlog("burn detected:", amount, currency, "from @" + from, "≈", steemEq.toFixed(3), "STEEM");
     logBurn({ from, amount, currency, steemEq, timestamp });
     triggerBurst(steemEq);
   }
@@ -312,6 +389,7 @@
     const t = timestamp ? timestamp.split("T")[1]?.replace("Z", "") : "";
     row.innerHTML =
       '<span class="t">' + (t || "") + '</span>' +
+      '<span class="from">@' + from + '</span>' +
       '<span class="amt">' + amount.toFixed(3) + " " + currency + "</span>" +
       '<span class="eq">≈ ' + steemEq.toFixed(2) + " STEEM</span>";
     logEl.prepend(row);
