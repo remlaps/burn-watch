@@ -100,6 +100,9 @@
   }
   #log .row:first-child{ opacity:1; color:var(--ink); }
   #log .row .t{ color:var(--dim); font-size:9px; flex:none; width:62px; }
+  #log .row .kind{ color:var(--dim2); font-size:9px; flex:none; width:38px; text-transform:uppercase; letter-spacing:.04em; }
+  #log .row .kind-burn{ color:var(--warn); opacity:.75; }
+  #log .row .kind-reward{ color:var(--live); opacity:.75; }
   #log .row .from{ color:var(--dim); font-size:9.5px; flex:none; }
   #log .row .amt{ font-weight:600; }
   #log .row .eq{ color:var(--dim); font-size:9.5px; }
@@ -276,6 +279,31 @@
   }
 
   /* ---------------------------------------------------------------
+   * VESTS -> STEEM RATIO
+   *
+   * Beneficiary reward payouts to @null (comment_benefactor_reward)
+   * are often paid partly or entirely in VESTS (Steem Power), not
+   * liquid STEEM/SBD. To fold those into the same standardized scale,
+   * convert VESTS using the chain's own vesting fund ratio:
+   *   STEEM per VEST = total_vesting_fund_steem / total_vesting_shares
+   * ------------------------------------------------------------- */
+  let steemPerVest = null;
+
+  async function refreshVestRatio() {
+    try {
+      const gp = await rpc("condenser_api.get_dynamic_global_properties", []);
+      const fund = parseAmount(gp.total_vesting_fund_steem);
+      const shares = parseAmount(gp.total_vesting_shares);
+      if (fund.amount > 0 && shares.amount > 0) {
+        steemPerVest = fund.amount / shares.amount;
+        dlog("vest ratio refreshed:", steemPerVest.toFixed(8), "STEEM per VEST");
+      }
+    } catch (e) {
+      dlog("vest ratio refresh failed:", e.message || e);
+    }
+  }
+
+  /* ---------------------------------------------------------------
    * BURN POLLING
    *
    * @null receives a lot of non-burn traffic too (beneficiary reward
@@ -298,6 +326,30 @@
     return { from: data.from, amount, currency, timestamp: entry.timestamp };
   }
 
+  // Beneficiary reward payouts to @null — e.g. posts that set 25% (or
+  // any %) beneficiary to @null. Paid as sbd_payout / steem_payout /
+  // vesting_payout (VESTS). Some entries are zero-valued placeholders
+  // pushed by the chain internally — those are filtered out downstream.
+  function extractBenefactorReward(entry) {
+    const op = entry.op;
+    if (!op || op[0] !== "comment_benefactor_reward") return null;
+    const data = op[1];
+    if (data.benefactor !== BURN_ACCOUNT) return null;
+    const sbd = parseAmount(data.sbd_payout).amount || 0;
+    const steem = parseAmount(data.steem_payout).amount || 0;
+    const vests = parseAmount(data.vesting_payout).amount || 0;
+    return { author: data.author, sbd, steem, vests, timestamp: entry.timestamp };
+  }
+
+  function extractEvent(entry) {
+    return extractBurn(entry) || extractBenefactorReward(entry) || null;
+  }
+
+  function dispatchEvent(evt) {
+    if ("currency" in evt) handleBurn(evt);
+    else handleReward(evt);
+  }
+
   async function pollBurns() {
     try {
       const latest = await rpc("condenser_api.get_account_history",
@@ -316,10 +368,10 @@
         const recent = latest
           .filter(r => Date.parse((r[1].timestamp || "") + "Z") >= cutoff)
           .sort((a, b) => a[0] - b[0]);
-        dlog("seeded baseline at index", lastIndex, "— checking", recent.length, "recent entries for burns");
+        dlog("seeded baseline at index", lastIndex, "— checking", recent.length, "recent entries");
         for (const [, entry] of recent) {
-          const burn = extractBurn(entry);
-          if (burn) { dlog("recent burn found on seed:", burn); handleBurn(burn); }
+          const evt = extractEvent(entry);
+          if (evt) { dlog("recent event found on seed:", evt); dispatchEvent(evt); }
         }
         return;
       }
@@ -351,12 +403,12 @@
       const fresh = [...seen.entries()].sort((a, b) => a[0] - b[0]);
       dlog("poll: checked", fresh.length, "new entries across", pages.length, "page(s)");
 
-      let burnsFound = 0;
+      let eventsFound = 0;
       for (const [idx, entry] of fresh) {
-        const burn = extractBurn(entry);
-        if (burn) { burnsFound++; handleBurn(burn); }
+        const evt = extractEvent(entry);
+        if (evt) { eventsFound++; dispatchEvent(evt); }
       }
-      dlog("poll complete —", burnsFound, "burn(s) found, lastIndex now", newestIndex);
+      dlog("poll complete —", eventsFound, "event(s) found, lastIndex now", newestIndex);
       lastIndex = Math.max(lastIndex, newestIndex);
     } catch (e) {
       dlog("poll failed:", e.message || e);
@@ -367,7 +419,37 @@
   function handleBurn({ from, amount, currency, timestamp }) {
     const steemEq = toSteemEquivalent(amount, currency);
     dlog("burn detected:", amount, currency, "from @" + from, "≈", steemEq.toFixed(3), "STEEM");
-    logBurn({ from, amount, currency, steemEq, timestamp });
+    logEvent({
+      kind: "burn",
+      label: "@" + from,
+      detail: amount.toFixed(3) + " " + currency,
+      steemEq,
+      timestamp
+    });
+    triggerBurst(steemEq);
+  }
+
+  function handleReward({ author, sbd, steem, vests, timestamp }) {
+    const steemFromSbd = sbd > 0 && sbdPerSteem ? sbd / sbdPerSteem : 0;
+    const steemFromVests = vests > 0 ? vests * (steemPerVest || 0) : 0;
+    const steemEq = steem + steemFromSbd + steemFromVests;
+    if (steemEq <= 0.0001) {
+      dlog("skipping zero-value benefactor reward entry (post by @" + author + ")");
+      return;
+    }
+    const parts = [];
+    if (steem > 0) parts.push(steem.toFixed(3) + " STEEM");
+    if (sbd > 0) parts.push(sbd.toFixed(3) + " SBD");
+    if (vests > 0) parts.push(vests.toFixed(3) + " VESTS");
+    dlog("beneficiary reward to @null from post by @" + author + ":", parts.join(", "),
+      "≈", steemEq.toFixed(3), "STEEM");
+    logEvent({
+      kind: "reward",
+      label: "@" + author,
+      detail: parts.join(" + "),
+      steemEq,
+      timestamp
+    });
     triggerBurst(steemEq);
   }
 
@@ -380,17 +462,19 @@
   }
 
   const logEl = document.getElementById("log");
-  function logBurn({ from, amount, currency, steemEq, timestamp }) {
+  function logEvent({ kind, label, detail, steemEq, timestamp }) {
     const empty = logEl.querySelector(".empty");
     if (empty) empty.remove();
 
     const row = document.createElement("div");
     row.className = "row";
     const t = timestamp ? timestamp.split("T")[1]?.replace("Z", "") : "";
+    const kindLabel = kind === "burn" ? "burn" : "reward";
     row.innerHTML =
       '<span class="t">' + (t || "") + '</span>' +
-      '<span class="from">@' + from + '</span>' +
-      '<span class="amt">' + amount.toFixed(3) + " " + currency + "</span>" +
+      '<span class="kind kind-' + kind + '">' + kindLabel + '</span>' +
+      '<span class="from">' + label + '</span>' +
+      '<span class="amt">' + detail + '</span>' +
       '<span class="eq">≈ ' + steemEq.toFixed(2) + " STEEM</span>";
     logEl.prepend(row);
 
@@ -401,6 +485,7 @@
 
   /* ---------------------------------------------------------------
    * FRACTAL RENDERER — animated Julia set
+
    * Ambient drift when idle; bursts of detail, heat, and speed
    * scaled to the size of a burn.
    * ------------------------------------------------------------- */
@@ -542,7 +627,9 @@
    * ------------------------------------------------------------- */
   requestAnimationFrame(tick);
   refreshFeed();
+  refreshVestRatio();
   setInterval(refreshFeed, FEED_POLL_MS);
+  setInterval(refreshVestRatio, FEED_POLL_MS);
   pollBurns();
   setInterval(pollBurns, POLL_MS);
 })();
