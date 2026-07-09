@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Burn Watch — Steem</title>
+<style>
+  :root{
+    --bg: #07080a;
+    --ink: #d9dce2;
+    --dim: #7d838f;
+    --dim2: #4b4f58;
+    --live: #6ee7a8;
+    --warn: #e0a458;
+    --err: #e05a5a;
+    --mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+  }
+  *{box-sizing:border-box;}
+  html,body{
+    margin:0; height:100%; width:100%;
+    background:var(--bg);
+    overflow:hidden;
+    font-family:var(--mono);
+    -webkit-font-smoothing:antialiased;
+  }
+  #stage{
+    position:relative;
+    width:100vw; height:100dvh;
+    display:flex; flex-direction:column;
+  }
+  canvas#fractal{
+    position:absolute; inset:0;
+    width:100%; height:100%;
+    display:block;
+    image-rendering:auto;
+  }
+  #veil{
+    position:absolute; inset:0;
+    background:radial-gradient(120% 90% at 50% 8%, transparent 0%, transparent 55%, rgba(5,6,8,0.55) 100%);
+    pointer-events:none;
+  }
+  #header{
+    position:relative; z-index:2;
+    padding:14px 16px 8px;
+    display:flex; align-items:baseline; gap:8px;
+    pointer-events:none;
+  }
+  #header .title{
+    font-size:11px; letter-spacing:.16em; text-transform:uppercase;
+    color:var(--ink); opacity:.85; font-weight:600;
+  }
+  #header .sub{
+    font-size:10px; letter-spacing:.06em; color:var(--dim);
+  }
+  #dot{
+    width:6px; height:6px; border-radius:50%;
+    background:var(--dim2);
+    box-shadow:0 0 0 rgba(0,0,0,0);
+    transition:background .4s ease, box-shadow .4s ease;
+    flex:none;
+  }
+  #dot.live{ background:var(--live); box-shadow:0 0 8px 1px rgba(110,231,168,.55); animation:pulse 2.4s ease-in-out infinite; }
+  #dot.warn{ background:var(--warn); }
+  #dot.err{ background:var(--err); }
+  @keyframes pulse{ 0%,100%{opacity:1;} 50%{opacity:.45;} }
+
+  #hud{
+    position:relative; z-index:2;
+    margin-top:auto;
+    padding:10px 14px 12px;
+    background:linear-gradient(to top, rgba(5,6,8,.9) 0%, rgba(5,6,8,.55) 55%, transparent 100%);
+    pointer-events:none;
+  }
+  #price{
+    font-size:9.5px; letter-spacing:.05em; color:var(--dim);
+    margin-bottom:6px;
+  }
+  #price b{ color:var(--dim); font-weight:600; }
+  #log{ display:flex; flex-direction:column; gap:3px; }
+  #log .row{
+    font-size:11px; line-height:1.4;
+    color:var(--ink);
+    display:flex; gap:8px; align-items:baseline;
+    opacity:0; transform:translateY(4px);
+    animation:rise .5s ease forwards;
+  }
+  #log .row .t{ color:var(--dim); font-size:9.5px; flex:none; }
+  #log .row .amt{ font-weight:600; }
+  #log .row .eq{ color:var(--dim); font-size:10px; }
+  #log .empty{ font-size:10.5px; color:var(--dim2); font-style:italic; }
+  @keyframes rise{ to{ opacity:1; transform:translateY(0); } }
+
+  @media (prefers-reduced-motion: reduce){
+    #dot.live{ animation:none; }
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="fractal"></canvas>
+  <div id="veil"></div>
+  <div id="header">
+    <div id="dot"></div>
+    <div class="title">Burn Watch</div>
+    <div class="sub">steem · sbd — live</div>
+  </div>
+  <div id="hud">
+    <div id="price">feed median — <b id="priceVal">loading…</b></div>
+    <div id="log"><div class="empty">watching the chain for burns…</div></div>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  /* ---------------------------------------------------------------
+   * CONFIG
+   * ------------------------------------------------------------- */
+  // Public Steem RPC nodes. Rotates on failure. Edit this list if a
+  // node goes offline — node uptime on Steem varies over time.
+  const RPC_NODES = [
+    "https://api.steemit.com",
+    "https://api.steemitdev.com",
+    "https://api.moecki.online",
+    "https://steemd.steemworld.org"
+  ];
+  const BURN_ACCOUNT = "null";
+  const POLL_MS = 20000;        // how often to check for new burns
+  const FEED_POLL_MS = 180000;  // how often to refresh the price feed
+  const HISTORY_LOOKBACK = 100; // entries fetched per poll
+  const MAX_LOG_ROWS = 4;
+  // Reference scale (in STEEM-equivalent) used to normalize burn size
+  // into a 0..1 "intensity" for the artwork. Set to ~10 SBD's worth of
+  // STEEM at current feed price (~95 STEEM as of this writing) — tune
+  // as the feed price drifts, or make this dynamic (see comment below).
+  const INTENSITY_REF = 95;
+
+  let nodeIdx = 0;
+
+  /* ---------------------------------------------------------------
+   * RPC HELPERS
+   * ------------------------------------------------------------- */
+  async function rpc(method, params) {
+    let lastErr;
+    for (let attempt = 0; attempt < RPC_NODES.length; attempt++) {
+      const url = RPC_NODES[nodeIdx];
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 8000);
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+          signal: ctrl.signal
+        });
+        clearTimeout(timer);
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const json = await res.json();
+        if (json.error) throw new Error(json.error.message || "RPC error");
+        setStatus("live");
+        return json.result;
+      } catch (e) {
+        lastErr = e;
+        nodeIdx = (nodeIdx + 1) % RPC_NODES.length;
+        setStatus("warn");
+      }
+    }
+    setStatus("err");
+    throw lastErr;
+  }
+
+  function parseAmount(amt) {
+    if (typeof amt === "string") {
+      const [num, cur] = amt.trim().split(" ");
+      return { amount: parseFloat(num), currency: cur };
+    }
+    if (amt && typeof amt === "object") {
+      const val = Number(amt.amount) / Math.pow(10, amt.precision);
+      const currency = amt.nai === "@@000000021" ? "STEEM"
+                      : amt.nai === "@@000000013" ? "SBD"
+                      : "UNKNOWN";
+      return { amount: val, currency };
+    }
+    return { amount: 0, currency: "UNKNOWN" };
+  }
+
+  /* ---------------------------------------------------------------
+   * PRICE FEED (median witness feed, used to standardize STEEM/SBD)
+   *
+   * IMPORTANT: condenser_api.get_feed_history's current_median_history
+   * is NOT always the raw witness median. Once the SBD debt ratio
+   * crosses the chain's threshold, the blockchain overwrites it with
+   * a capped "haircut" price (see steemit/steem source: min_price is
+   * substituted in whenever it's worse than the real median).
+   *
+   * price_history, however, is the raw queue of per-round median
+   * snapshots (roughly hourly, over the trailing ~3.5 days) and is
+   * NOT haircut-adjusted — only current_median_history is. So we
+   * compute the median ourselves over price_history instead of
+   * trusting current_median_history. One RPC call, no per-witness
+   * polling needed.
+   * ------------------------------------------------------------- */
+  let sbdPerSteem = null; // median price: SBD per 1 STEEM
+
+  async function refreshFeed() {
+    try {
+      const result = await rpc("condenser_api.get_feed_history", []);
+      const history = result.price_history;
+      if (!Array.isArray(history) || history.length === 0) throw new Error("empty price_history");
+
+      const prices = history
+        .map(h => {
+          const base = parseAmount(h.base);
+          const quote = parseAmount(h.quote);
+          return quote.amount > 0 ? base.amount / quote.amount : null;
+        })
+        .filter(v => v !== null && v > 0);
+      if (prices.length === 0) throw new Error("no valid price_history entries");
+
+      prices.sort((a, b) => a - b);
+      const mid = Math.floor(prices.length / 2);
+      const median = prices.length % 2
+        ? prices[mid]
+        : (prices[mid - 1] + prices[mid]) / 2;
+
+      sbdPerSteem = median;
+      document.getElementById("priceVal").textContent =
+        "1 STEEM ≈ " + sbdPerSteem.toFixed(3) + " SBD (median of hourly price_history, n=" + prices.length + ")";
+    } catch (e) {
+      // Fallback only: chain-reported feed, which may be haircut-capped.
+      try {
+        const result = await rpc("condenser_api.get_feed_history", []);
+        const med = result.current_median_history;
+        const base = parseAmount(med.base);
+        const quote = parseAmount(med.quote);
+        if (base.amount > 0 && quote.amount > 0) {
+          sbdPerSteem = base.amount / quote.amount;
+          document.getElementById("priceVal").textContent =
+            "1 STEEM ≈ " + sbdPerSteem.toFixed(3) + " SBD (chain feed — fallback)";
+        }
+      } catch (e2) {
+        // keep last known price; UI status dot already reflects the issue
+      }
+    }
+  }
+
+  function toSteemEquivalent(amount, currency) {
+    if (currency === "STEEM") return amount;
+    if (currency === "SBD" && sbdPerSteem) return amount / sbdPerSteem;
+    return amount; // fallback: treat 1:1 if feed unavailable
+  }
+
+  /* ---------------------------------------------------------------
+   * BURN POLLING
+   * ------------------------------------------------------------- */
+  let lastIndex = null;
+
+  async function pollBurns() {
+    try {
+      const result = await rpc("condenser_api.get_account_history",
+        [BURN_ACCOUNT, -1, HISTORY_LOOKBACK]);
+      if (!Array.isArray(result) || result.length === 0) return;
+
+      if (lastIndex === null) {
+        // seed baseline on first run — don't fire historic bursts
+        lastIndex = Math.max(...result.map(r => r[0]));
+        return;
+      }
+
+      const fresh = result
+        .filter(r => r[0] > lastIndex)
+        .sort((a, b) => a[0] - b[0]);
+
+      for (const [idx, entry] of fresh) {
+        lastIndex = Math.max(lastIndex, idx);
+        const op = entry.op;
+        if (!op || op[0] !== "transfer") continue;
+        const data = op[1];
+        if (data.to !== BURN_ACCOUNT) continue;
+        const { amount, currency } = parseAmount(data.amount);
+        if (currency !== "STEEM" && currency !== "SBD") continue;
+        if (amount <= 0) continue;
+        handleBurn({ from: data.from, amount, currency, timestamp: entry.timestamp });
+      }
+    } catch (e) {
+      // node rotation already handled inside rpc(); just retry next tick
+    }
+  }
+
+  function handleBurn({ from, amount, currency, timestamp }) {
+    const steemEq = toSteemEquivalent(amount, currency);
+    logBurn({ from, amount, currency, steemEq, timestamp });
+    triggerBurst(steemEq);
+  }
+
+  /* ---------------------------------------------------------------
+   * HUD LOGGING
+   * ------------------------------------------------------------- */
+  const dot = document.getElementById("dot");
+  function setStatus(state) {
+    dot.className = state;
+  }
+
+  const logEl = document.getElementById("log");
+  function logBurn({ from, amount, currency, steemEq, timestamp }) {
+    const empty = logEl.querySelector(".empty");
+    if (empty) empty.remove();
+
+    const row = document.createElement("div");
+    row.className = "row";
+    const t = timestamp ? timestamp.split("T")[1]?.replace("Z", "") : "";
+    row.innerHTML =
+      '<span class="t">' + (t || "") + '</span>' +
+      '<span class="amt">' + amount.toFixed(3) + " " + currency + "</span>" +
+      '<span class="eq">≈ ' + steemEq.toFixed(2) + " STEEM</span>";
+    logEl.prepend(row);
+
+    while (logEl.children.length > MAX_LOG_ROWS) {
+      logEl.removeChild(logEl.lastChild);
+    }
+  }
+
+  /* ---------------------------------------------------------------
+   * FRACTAL RENDERER — animated Julia set
+   * Ambient drift when idle; bursts of detail, heat, and speed
+   * scaled to the size of a burn.
+   * ------------------------------------------------------------- */
+  const canvas = document.getElementById("fractal");
+  const ctx = canvas.getContext("2d", { alpha: false });
+
+  // Offscreen low-res buffer, upscaled — keeps per-frame cost bounded
+  // no matter how wide the panel is.
+  const buffer = document.createElement("canvas");
+  const bctx = buffer.getContext("2d");
+  let bufImg;
+
+  function sizeBuffer() {
+    const rect = canvas.getBoundingClientRect();
+    canvas.width = Math.round(rect.width);
+    canvas.height = Math.round(rect.height);
+    const aspect = rect.height / Math.max(rect.width, 1);
+    const bw = 170;
+    const bh = Math.max(1, Math.round(bw * aspect));
+    buffer.width = bw;
+    buffer.height = bh;
+    bufImg = bctx.createImageData(bw, bh);
+  }
+
+  window.addEventListener("resize", () => sizeBuffer());
+  sizeBuffer();
+
+  // Animation state
+  const state = {
+    theta: 0.0,
+    radius: 0.7885,
+    thetaSpeed: 0.0016,
+    maxIter: 60,
+    temp: 0.12,          // 0 = cold (idle) .. 1 = white-hot (huge burn)
+    tempTarget: 0.12,
+    zoomPulse: 0,         // decays after a burst
+    detailTarget: 60,
+    burstDecay: 0.965
+  };
+
+  function triggerBurst(steemEq) {
+    const intensity = Math.min(1, Math.log10(1 + steemEq) / Math.log10(1 + INTENSITY_REF));
+    state.tempTarget = 0.12 + intensity * 0.88;
+    state.detailTarget = 60 + Math.round(intensity * 160);
+    state.zoomPulse = Math.min(1, state.zoomPulse + 0.5 + intensity * 0.5);
+    state.thetaSpeed = 0.0016 + intensity * 0.01;
+  }
+
+  function heatColor(t, temp) {
+    // t: normalized escape value (0..1). temp: 0 cold .. 1 hot.
+    // Hue sweeps from violet/blue (cold) to amber/red (hot), with
+    // iteration-based cycling layered on top for the "swirl".
+    const coldHue = 250, hotHue = 18;
+    const baseHue = coldHue + (hotHue - coldHue) * temp;
+    const hue = (baseHue + t * 70 - 35 + 360) % 360;
+    const sat = 55 + temp * 35 + t * 10;
+    const light = 8 + t * (46 + temp * 22);
+    return hslToRgb(hue / 360, Math.min(1, sat / 100), Math.min(1, light / 100));
+  }
+
+  function hslToRgb(h, s, l) {
+    if (s === 0) { const v = l * 255; return [v, v, v]; }
+    const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+    const p = 2 * l - q;
+    const hue2rgb = (p, q, t) => {
+      if (t < 0) t += 1; if (t > 1) t -= 1;
+      if (t < 1/6) return p + (q - p) * 6 * t;
+      if (t < 1/2) return q;
+      if (t < 2/3) return p + (q - p) * (2/3 - t) * 6;
+      return p;
+    };
+    return [
+      Math.round(hue2rgb(p, q, h + 1/3) * 255),
+      Math.round(hue2rgb(p, q, h) * 255),
+      Math.round(hue2rgb(p, q, h - 1/3) * 255)
+    ];
+  }
+
+  function renderJulia() {
+    const w = buffer.width, h = buffer.height;
+    const data = bufImg.data;
+
+    const cRe = state.radius * Math.cos(state.theta);
+    const cIm = state.radius * Math.sin(state.theta);
+    const zoom = 1.15 - state.zoomPulse * 0.28; // pulse = brief zoom-in
+    const iter = state.maxIter;
+
+    const scale = 2.6 * zoom / Math.min(w, h);
+    for (let py = 0; py < h; py++) {
+      const y0 = (py - h / 2) * scale;
+      for (let px = 0; px < w; px++) {
+        const x0 = (px - w / 2) * scale;
+        let zr = x0, zi = y0, i = 0;
+        while (zr * zr + zi * zi < 4 && i < iter) {
+          const nr = zr * zr - zi * zi + cRe;
+          zi = 2 * zr * zi + cIm;
+          zr = nr;
+          i++;
+        }
+        let t;
+        if (i >= iter) {
+          t = 0;
+        } else {
+          const log_zn = Math.log(zr * zr + zi * zi) / 2;
+          const nu = Math.log(log_zn / Math.LN2) / Math.LN2;
+          t = Math.min(1, (i + 1 - nu) / iter);
+        }
+        const [r, g, b] = heatColor(t, state.temp);
+        const idx = (py * w + px) * 4;
+        data[idx] = r; data[idx + 1] = g; data[idx + 2] = b; data[idx + 3] = 255;
+      }
+    }
+    bctx.putImageData(bufImg, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(buffer, 0, 0, canvas.width, canvas.height);
+  }
+
+  let frame = 0;
+  function tick() {
+    frame++;
+    // ease toward burst targets, then decay back to idle
+    state.temp += (state.tempTarget - state.temp) * 0.02;
+    state.maxIter += (state.detailTarget - state.maxIter) * 0.03;
+    state.tempTarget = Math.max(0.12, state.tempTarget * 0.994);
+    state.detailTarget = Math.max(60, state.detailTarget * 0.992);
+    state.thetaSpeed = Math.max(0.0016, state.thetaSpeed * 0.995);
+    state.zoomPulse *= state.burstDecay;
+
+    state.theta += state.thetaSpeed;
+    state.radius = 0.7885 + 0.02 * Math.sin(frame * 0.004);
+
+    // render at ~30fps for perf headroom
+    if (frame % 2 === 0) renderJulia();
+    requestAnimationFrame(tick);
+  }
+
+  /* ---------------------------------------------------------------
+   * BOOT
+   * ------------------------------------------------------------- */
+  requestAnimationFrame(tick);
+  refreshFeed();
+  setInterval(refreshFeed, FEED_POLL_MS);
+  pollBurns();
+  setInterval(pollBurns, POLL_MS);
+})();
+</script>
+</body>
+</html>
